@@ -1,0 +1,8 @@
+build/
+dist/
+tools/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
