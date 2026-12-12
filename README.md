@@ -22,6 +22,11 @@ dctool ipbin read <IP.BIN>
 dctool ipbin write <in> <out> [--product-name ...] [--region-free] [--vga=on]
 dctool gdi info <game.gdi> [--output tracks.json]
 dctool gdi extract-ipbin <game.gdi> <out>
+dctool gdi extract <game.gdi> <out-dir> [--sorttxt] [--bootsector] [--json]
+dctool gdi sorttxt <game.gdi> [out.txt] [--crit=...] [--prefix=...]
+dctool gdi shrink <game.gdi> [out-dir] [--keep-backup|--no-backup] [--json]
+dctool gdi fix <game.gdi> <out.gdi>
+dctool gdi to-iso <game.gdi> <out.iso>
 dctool dcp build <original-dir> <modified-dir> <out.dcp> [--no-xdelta]
 dctool dcp apply <patch.dcp> <disc-dir> <out-dir> [--ignore-checksum]
 ```
@@ -55,6 +60,39 @@ dctool gdi extract-ipbin game.gdi IP.BIN
 `gdi info` reports track number, LBA, data/audio type, sector size, filename,
 and file size. `extract-ipbin` prefers the high-density data track (LBA >=
 45000), which is where Dreamcast boot sectors live.
+
+### GDI extraction toolkit
+
+These commands are a C++ port of
+[`gditools`](https://github.com/einsteinx2/gditools) and its bundled
+`iso9660.py` parser. They read the ISO9660 filesystem that lives on the
+GD-ROM's high-density data track (LBA 45000) and need no external tools.
+
+```bash
+# Extract the whole filesystem tree, plus sorttxt.txt and IP.BIN.
+dctool gdi extract game.gdi ./extracted --sorttxt --bootsector
+
+# Generate a sorttxt for burn order (stdout, or write to a file).
+dctool gdi sorttxt game.gdi sorttxt.txt --biggest-outer
+
+# Shrink a dump in place, backing up every touched file to *.bak first.
+dctool gdi shrink game.gdi --keep-backup
+
+# Rewrite a malformed track listing and merge the tracks into one ISO.
+dctool gdi fix game.gdi fixed.gdi
+dctool gdi to-iso game.gdi disc.iso
+```
+
+`extract` writes files under their absolute ISO9660 paths (for example
+`DIR1/FILE.TXT`) and preserves each record's timestamp. `sorttxt` follows
+gditools' format exactly: `{prefix}{path} {importance}` with CRLF line endings,
+where the first entry is the last object written to the disc. `--crit` selects
+`ex_loc` (default), `size`, or `name`; a lowercase criterion reverses the order,
+and `--biggest-outer` / `--smallest-outer` are shortcuts for the size variants.
+`shrink` rebuilds track01/02 as dummies, rewrites the TOC and data tracks as
+2048-byte ISO files, drops the padding between them, and reports the input and
+output sizes. `to-iso` preserves the disc's absolute LBA layout so the result is
+a valid (if sparse) ISO9660 image.
 
 ### DCP
 
@@ -100,6 +138,12 @@ This is a port of the Dreamcast modules from
 The DCP format follows Universal Dreamcast Patcher v2.1.7. See also the OpenROM
 changelog entry for DCP builder compatibility:
 <https://github.com/M5Devs/OpenROM/blob/main/CHANGELOG.md>.
+
+The `gdi extract`, `gdi sorttxt`, `gdi shrink`, `gdi fix`, and `gdi to-iso`
+commands are a C++ port of [`gditools`](https://github.com/einsteinx2/gditools)
+by FamilyGuy (GPL-3.0) and the bundled
+[`iso9660.py`](https://github.com/barneygale/iso9660) by Barney Gale (BSD).
+See [`ATTRIBUTION.md`](ATTRIBUTION.md) for details.
 
 `dctool` is licensed under the GNU General Public License v3.0 or later. See
 [`LICENSE`](LICENSE).

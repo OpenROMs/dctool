@@ -8,6 +8,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(dctool_core STATIC
   src/ipbin_editor.cpp
   src/gdi_reader.cpp
+  src/iso9660_reader.cpp
+  src/gdi_extract.cpp
+  src/gdi_sorttxt.cpp
+  src/gdi_shrink.cpp
+  src/gdi_fix.cpp
+  src/gdi_to_iso.cpp
   src/dcp_builder.cpp
   src/dcp_patcher.cpp
   src/process_runner.cpp
@@ -52,6 +58,10 @@ add_executable(dctool_tests
   tests/test_main.cpp
   tests/test_ipbin_editor.cpp
   tests/test_gdi_reader.cpp
+  tests/test_iso9660_reader.cpp
+  tests/test_gdi_extract.cpp
+  tests/test_gdi_sorttxt.cpp
+  tests/test_gdi_shrink.cpp
   tests/test_dcp_builder.cpp
   tests/test_dcp_patcher.cpp
 )
@@ -67,3 +77,9 @@ add_test(NAME dctool_version COMMAND dctool --version)
 set_tests_properties(dctool_version PROPERTIES PASS_REGULAR_EXPRESSION "dctool 1\\.0\\.0")
 add_test(NAME dctool_help COMMAND dctool --help)
 set_tests_properties(dctool_help PROPERTIES PASS_REGULAR_EXPRESSION "dcp build")
+
+foreach(gdi_cmd extract sorttxt shrink fix to-iso)
+  add_test(NAME dctool_gdi_${gdi_cmd}_help COMMAND dctool gdi ${gdi_cmd} --help)
+  set_tests_properties(dctool_gdi_${gdi_cmd}_help PROPERTIES
+    PASS_REGULAR_EXPRESSION "Usage: dctool gdi ${gdi_cmd}")
+endforeach()
