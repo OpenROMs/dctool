@@ -11,6 +11,16 @@
 
 using namespace dctool;
 
+namespace {
+
+// Temp dirs resolve differently across platforms (e.g. macOS /var ->
+// /private/var), so compare canonical paths rather than raw strings.
+fs::path canonical(const std::string& value) {
+  return testutil::fs::weakly_canonical(from_utf8(value));
+}
+
+}  // namespace
+
 TEST_CASE("gdishrink rewrites the dump in place and keeps backups") {
   testutil::TempDir tmp("shrink_inplace");
   // Pad the low-density tracks so the dummy replacements are still a net win.
@@ -22,7 +32,7 @@ TEST_CASE("gdishrink rewrites the dump in place and keeps backups") {
   CHECK(result.input_size > 0);
   CHECK(result.output_size > 0);
   CHECK(result.output_size < result.input_size);
-  CHECK(result.output_gdi == (tmp.path / "game.gdi").string());
+  CHECK(canonical(result.output_gdi) == canonical((tmp.path / "game.gdi").string()));
 
   // New tracks exist and the originals were preserved as .bak.
   CHECK(testutil::fs::exists(tmp.path / "track01.iso"));
@@ -76,7 +86,7 @@ TEST_CASE("gdishrink can write to a separate output directory") {
   options.out_dir = odir.string();
   const auto result = gdi_shrink(fx.gdi_path, options);
 
-  CHECK(result.output_gdi == (odir / "game.gdi").string());
+  CHECK(canonical(result.output_gdi) == canonical((odir / "game.gdi").string()));
   CHECK(testutil::fs::exists(odir / "track01.iso"));
   CHECK(testutil::fs::exists(odir / "track04.iso"));
   // Originals are untouched.
