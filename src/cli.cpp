@@ -7,7 +7,12 @@
 #include "common.h"
 #include "dcp_builder.h"
 #include "dcp_patcher.h"
+#include "gdi_extract.h"
+#include "gdi_fix.h"
 #include "gdi_reader.h"
+#include "gdi_shrink.h"
+#include "gdi_sorttxt.h"
+#include "gdi_to_iso.h"
 #include "ipbin_editor.h"
 
 #ifndef DCTOOL_VERSION
@@ -38,6 +43,21 @@ std::string option_value(const std::vector<std::string>& args,
   return {};
 }
 
+bool option_present(const std::vector<std::string>& args,
+                    const std::string& name) {
+  const std::string prefix = name + "=";
+  for (const auto& arg : args) {
+    if (arg == name || arg.rfind(prefix, 0) == 0) return true;
+  }
+  return false;
+}
+
+std::string positional_arg(const std::vector<std::string>& args, size_t index) {
+  if (index >= args.size()) return {};
+  if (!args[index].empty() && args[index][0] == '-') return {};
+  return args[index];
+}
+
 void print_help() {
   std::cout
       << "dctool " << DCTOOL_VERSION << " - Dreamcast disc toolkit\n\n"
@@ -46,8 +66,20 @@ void print_help() {
       << "  dctool ipbin write <in> <out> [options]\n"
       << "  dctool gdi info <game.gdi> [--output <json>]\n"
       << "  dctool gdi extract-ipbin <game.gdi> <out>\n"
+      << "  dctool gdi extract <game.gdi> <out-dir> [--sorttxt] [--bootsector] [--json]\n"
+      << "  dctool gdi sorttxt <game.gdi> [out.txt] [options]\n"
+      << "  dctool gdi shrink <game.gdi> [out-dir] [--keep-backup|--no-backup] [--json]\n"
+      << "  dctool gdi fix <game.gdi> <out.gdi>\n"
+      << "  dctool gdi to-iso <game.gdi> <out.iso>\n"
       << "  dctool dcp build <original-dir> <modified-dir> <out.dcp> [options]\n"
       << "  dctool dcp apply <patch.dcp> <disc-dir> <out-dir> [options]\n\n"
+      << "GDI sorttxt options:\n"
+      << "  --crit=<ex_loc|size|name>  Sort criterion (case toggles direction)\n"
+      << "  --prefix=<path>            Path prefix in each entry (default: data)\n"
+      << "  --dummy=<name>             Dummy filename appended last (default: 0.0)\n"
+      << "  --spacer=<n>               Importance step between entries (default: 1)\n"
+      << "  --biggest-outer            Put biggest files at the disc's outer edge\n"
+      << "  --smallest-outer           Put smallest files at the disc's outer edge\n\n"
       << "IP.BIN write options:\n"
       << "  --product-name <text>      --product-number <text>\n"
       << "  --product-version <text>   --release-date <text>\n"
@@ -125,20 +157,91 @@ int command_ipbin(const std::vector<std::string>& args) {
   return 0;
 }
 
+void print_gdi_help() {
+  std::cout
+      << "dctool gdi - Dreamcast GDI tools\n\n"
+      << "Usage:\n"
+      << "  dctool gdi info <game.gdi> [--output <json>] [--quiet]\n"
+      << "  dctool gdi extract-ipbin <game.gdi> <out>\n"
+      << "  dctool gdi extract <game.gdi> <out-dir> [--sorttxt] [--bootsector] [--json]\n"
+      << "  dctool gdi sorttxt <game.gdi> [out.txt] [options]\n"
+      << "  dctool gdi shrink <game.gdi> [out-dir] [--keep-backup|--no-backup] [--json]\n"
+      << "  dctool gdi fix <game.gdi> <out.gdi>\n"
+      << "  dctool gdi to-iso <game.gdi> <out.iso>\n";
+}
+
+void print_gdi_action_help(const std::string& action) {
+  if (action == "extract") {
+    std::cout
+        << "Usage: dctool gdi extract <game.gdi> <out-dir> [options]\n\n"
+        << "Extracts the full ISO9660 filesystem from the GD-ROM data track.\n\n"
+        << "Options:\n"
+        << "  --sorttxt      Also write sorttxt.txt into <out-dir>\n"
+        << "  --bootsector   Also extract IP.BIN into <out-dir>\n"
+        << "  --json         Print one JSON result object\n";
+  } else if (action == "sorttxt") {
+    std::cout
+        << "Usage: dctool gdi sorttxt <game.gdi> [out.txt] [options]\n\n"
+        << "Generates sorttxt.txt for the disc's burn order. Writes to stdout\n"
+        << "when no output file is given.\n\n"
+        << "Options:\n"
+        << "  --crit=<ex_loc|size|name>  Sort criterion (default: ex_loc)\n"
+        << "  --prefix=<path>            Path prefix (default: data)\n"
+        << "  --dummy=<name>             Dummy filename appended last (default: 0.0)\n"
+        << "  --spacer=<n>               Importance step (default: 1)\n"
+        << "  --biggest-outer            Biggest files at the disc's outer edge\n"
+        << "  --smallest-outer           Smallest files at the disc's outer edge\n";
+  } else if (action == "shrink") {
+    std::cout
+        << "Usage: dctool gdi shrink <game.gdi> [out-dir] [options]\n\n"
+        << "Rewrites the dump with dummy low-density tracks and 2048-byte ISO\n"
+        << "data tracks, dropping the padding between the TOC and game data.\n"
+        << "Shrinking in place backs everything up to <name>.bak first.\n\n"
+        << "Options:\n"
+        << "  --keep-backup   Keep the .bak files (default when in place)\n"
+        << "  --no-backup     Do not create .bak files\n"
+        << "  --erase-backup  Delete the .bak files after a successful shrink\n"
+        << "  --json          Print one JSON result object\n";
+  } else if (action == "fix") {
+    std::cout
+        << "Usage: dctool gdi fix <game.gdi> <out.gdi>\n\n"
+        << "Rewrites the GDI track listing in canonical form (recomputed count,\n"
+        << "normalised spacing and quoting, validated LBA 45000 data track).\n";
+  } else if (action == "to-iso") {
+    std::cout
+        << "Usage: dctool gdi to-iso <game.gdi> <out.iso>\n\n"
+        << "Merges every GDI track into a single 2048-byte/sector ISO while\n"
+        << "preserving the disc's absolute LBA layout.\n";
+  } else {
+    print_gdi_help();
+  }
+}
+
 int command_gdi(const std::vector<std::string>& args) {
-  if (args.size() < 2) return fail("gdi needs info or extract-ipbin");
+  if (args.size() < 2) return fail("gdi needs a subcommand");
   const std::string& action = args[1];
+  const bool json = has_flag(args, "--json");
+
+  if (action == "--help" || action == "-h" || action == "help") {
+    print_gdi_help();
+    return 0;
+  }
+  if (has_flag(args, "--help") || has_flag(args, "-h")) {
+    print_gdi_action_help(action);
+    return 0;
+  }
+
   if (action == "info") {
     if (args.size() < 3) return fail("gdi info needs a .gdi path");
-    const std::string json = dctool::gdi_json(args[2]);
+    const std::string json_text = dctool::gdi_json(args[2]);
     const std::string output = option_value(args, "--output");
     if (!output.empty()) {
       std::ofstream out(dctool::from_utf8(output), std::ios::binary | std::ios::trunc);
       if (!out) return fail("cannot write " + output);
-      out << json << "\n";
+      out << json_text << "\n";
     }
     if (output.empty() || !has_flag(args, "--quiet")) {
-      std::cout << json << "\n";
+      std::cout << json_text << "\n";
     }
     return 0;
   }
@@ -149,6 +252,107 @@ int command_gdi(const std::vector<std::string>& args) {
       return fail("cannot write " + args[3]);
     }
     std::cout << "Extracted IP.BIN: " << args[3] << "\n";
+    return 0;
+  }
+  if (action == "extract") {
+    if (args.size() < 4) return fail("gdi extract needs <game.gdi> <out-dir>");
+    dctool::GdiExtractOptions options;
+    options.sorttxt = has_flag(args, "--sorttxt");
+    options.bootsector = has_flag(args, "--bootsector");
+    const auto result = dctool::gdi_extract(args[2], args[3], options);
+    if (json) {
+      std::cout << "{"
+                << "\"success\":true,"
+                << "\"output_dir\":" << dctool::json_string(args[3]) << ","
+                << "\"files\":" << result.files << ","
+                << "\"directories\":" << result.directories << ","
+                << "\"bytes\":" << result.bytes << ","
+                << "\"sorttxt\":" << dctool::json_bool(options.sorttxt) << ","
+                << "\"bootsector\":" << dctool::json_bool(options.bootsector)
+                << "}\n";
+    } else {
+      std::cout << "Extracted " << result.files << " files ("
+                << result.directories << " directories, "
+                << dctool::format_bytes(static_cast<int64_t>(result.bytes))
+                << ") to " << args[3] << "\n";
+    }
+    return 0;
+  }
+  if (action == "sorttxt") {
+    if (args.size() < 3) return fail("gdi sorttxt needs <game.gdi>");
+    dctool::GdiSorttxtOptions options;
+    if (option_present(args, "--crit")) options.crit = option_value(args, "--crit");
+    if (option_present(args, "--prefix")) options.prefix = option_value(args, "--prefix");
+    if (option_present(args, "--dummy")) options.dummy = option_value(args, "--dummy");
+    if (option_present(args, "--spacer")) {
+      try {
+        options.spacer = std::stoi(option_value(args, "--spacer"));
+      } catch (...) {
+        return fail("--spacer must be an integer");
+      }
+    }
+    if (has_flag(args, "--biggest-outer")) {
+      options.crit = "ex_len";
+    } else if (has_flag(args, "--smallest-outer")) {
+      options.crit = "EX_LEN";
+    }
+    const std::string text = dctool::gdi_build_sorttxt(args[2], options);
+    const std::string output = positional_arg(args, 3);
+    if (output.empty()) {
+      std::cout << text;
+    } else {
+      std::ofstream out(dctool::from_utf8(output), std::ios::binary | std::ios::trunc);
+      if (!out) return fail("cannot write " + output);
+      out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+    return 0;
+  }
+  if (action == "shrink") {
+    if (args.size() < 3) return fail("gdi shrink needs <game.gdi>");
+    dctool::GdiShrinkOptions options;
+    options.out_dir = positional_arg(args, 3);
+    options.backup = !has_flag(args, "--no-backup");
+    options.erase_backup = has_flag(args, "--erase-backup");
+    const auto result = dctool::gdi_shrink(args[2], options);
+    if (json) {
+      std::cout << "{"
+                << "\"success\":true,"
+                << "\"input_size\":" << result.input_size << ","
+                << "\"output_size\":" << result.output_size << ","
+                << "\"output\":" << dctool::json_string(result.output_gdi) << ","
+                << "\"first_file_sector\":" << result.first_file_sector << ","
+                << "\"last_toc_sector\":" << result.last_toc_sector
+                << "}\n";
+    } else {
+      const double saved =
+          (static_cast<double>(result.input_size) -
+           static_cast<double>(result.output_size)) / 1e6;
+      const double percent =
+          result.input_size == 0
+              ? 0.0
+              : 100.0 * (1.0 - static_cast<double>(result.output_size) /
+                                   static_cast<double>(result.input_size));
+      std::cout << "GDIshrink results on " << args[2] << ":\n"
+                << "    Input:  "
+                << dctool::format_bytes(static_cast<int64_t>(result.input_size))
+                << "\n    Output: "
+                << dctool::format_bytes(static_cast<int64_t>(result.output_size))
+                << "\n"
+                << "Saved " << dctool::format_bytes(static_cast<int64_t>(saved * 1e6))
+                << ", or " << percent << "% smaller\n";
+    }
+    return 0;
+  }
+  if (action == "fix") {
+    if (args.size() < 4) return fail("gdi fix needs <game.gdi> <out.gdi>");
+    dctool::gdi_fix(args[2], args[3]);
+    std::cout << "Repaired GDI: " << args[3] << "\n";
+    return 0;
+  }
+  if (action == "to-iso") {
+    if (args.size() < 4) return fail("gdi to-iso needs <game.gdi> <out.iso>");
+    dctool::gdi_to_iso(args[2], args[3]);
+    std::cout << "Wrote ISO: " << args[3] << "\n";
     return 0;
   }
   return fail("unknown gdi action: " + action);
