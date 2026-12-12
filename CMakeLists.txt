@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(dctool VERSION 1.0.0 LANGUAGES C CXX)
+project(dctool VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,7 +74,7 @@ target_link_libraries(dctool_tests PRIVATE dctool_core)
 
 add_test(NAME dctool_tests COMMAND dctool_tests)
 add_test(NAME dctool_version COMMAND dctool --version)
-set_tests_properties(dctool_version PROPERTIES PASS_REGULAR_EXPRESSION "dctool 1\\.0\\.0")
+set_tests_properties(dctool_version PROPERTIES PASS_REGULAR_EXPRESSION "dctool 2\\.0\\.0")
 add_test(NAME dctool_help COMMAND dctool --help)
 set_tests_properties(dctool_help PROPERTIES PASS_REGULAR_EXPRESSION "dcp build")
 
