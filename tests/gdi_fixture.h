@@ -129,7 +129,8 @@ inline std::vector<uint8_t> build_pvd(uint32_t volume_sectors,
 }
 
 inline Fixture make(const fs::path& dir, uint32_t track01_sectors = 1,
-                    uint32_t track02_sectors = 1) {
+                    uint32_t track02_sectors = 1,
+                    uint32_t volume_sectors = kTrackSectors) {
   Fixture fx;
   fx.dir = dir;
   fx.track01_sectors = track01_sectors;
@@ -191,7 +192,7 @@ inline Fixture make(const fs::path& dir, uint32_t track01_sectors = 1,
     p += 4;
   }
 
-  const auto pvd = build_pvd(kTrackSectors,
+  const auto pvd = build_pvd(volume_sectors,
                              static_cast<uint32_t>(path_table.size()),
                              kDataLba + kPathTableSector, root_self);
   std::vector<uint8_t> term(kSectorSize, 0);

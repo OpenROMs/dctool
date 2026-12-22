@@ -7,6 +7,7 @@
 #include "common.h"
 #include "dcp_builder.h"
 #include "dcp_patcher.h"
+#include "gdi_detect.h"
 #include "gdi_extract.h"
 #include "gdi_fix.h"
 #include "gdi_reader.h"
@@ -16,7 +17,7 @@
 #include "ipbin_editor.h"
 
 #ifndef DCTOOL_VERSION
-#define DCTOOL_VERSION "1.0.0"
+#define DCTOOL_VERSION "2.1.0"
 #endif
 
 namespace {
@@ -62,8 +63,9 @@ void print_help() {
   std::cout
       << "dctool " << DCTOOL_VERSION << " - Dreamcast disc toolkit\n\n"
       << "Usage:\n"
-      << "  dctool ipbin read <IP.BIN> [--json]\n"
+      << "  dctool ipbin read <IP.BIN|disc.gdi|disc.cue|disc.cdi> [--json]\n"
       << "  dctool ipbin write <in> <out> [options]\n"
+      << "  dctool ipbin write <disc.gdi|disc.cue|disc.cdi> --in-place [options]\n"
       << "  dctool gdi info <game.gdi> [--output <json>]\n"
       << "  dctool gdi extract-ipbin <game.gdi> <out>\n"
       << "  dctool gdi extract <game.gdi> <out-dir> [--sorttxt] [--bootsector] [--json]\n"
@@ -87,7 +89,9 @@ void print_help() {
       << "  --hardware-id <text>       --software-type <text>\n"
       << "  --peripherals <hex>        --region <keep|J|U|E|JUE>\n"
       << "  --region-free              --vga=<on|off|keep>\n"
+      << "  --in-place                 Edit the disc image in place\n"
       << "  --json\n\n"
+      << "IP.BIN read/write accepts a raw IP.BIN, GDI, CUE/BIN or CDI image.\n\n"
       << "DCP options:\n"
       << "  --no-xdelta                Store changed files whole instead of xdelta\n"
       << "  --xdelta3 <path>           Use a specific xdelta3 executable\n"
@@ -95,7 +99,7 @@ void print_help() {
       << "  --progress                 Print progress lines to stderr\n"
       << "  --json                     Print one JSON result object\n\n"
       << "DCP files are ZIP containers compatible with Universal Dreamcast\n"
-      << "Patcher (UDP) v2.1.7: bootsector/IP.BIN, full-file entries, and\n"
+      << "Patcher (UDP) v2.1.9: bootsector/IP.BIN, full-file entries, and\n"
       << "xdelta/<path>.xdelta deltas.\n";
 }
 
@@ -109,10 +113,15 @@ int command_ipbin(const std::vector<std::string>& args) {
     return 0;
   }
   if (action != "write") return fail("unknown ipbin action: " + action);
-  if (args.size() < 4) return fail("ipbin write needs <in> <out>");
+  if (args.size() < 3) return fail("ipbin write needs <in> <out>");
+  const bool in_place = has_flag(args, "--in-place") || has_flag(args, "-i");
+  const std::string output =
+      in_place ? args[2] : positional_arg(args, 3);
+  if (output.empty()) {
+    return fail("ipbin write needs <in> <out> (or --in-place)");
+  }
 
   auto info = dctool::read_ipbin(args[2]);
-  const std::string output = args[3];
   auto set = [&](const std::string& name, std::string& field) {
     const std::string value = option_value(args, name);
     if (!value.empty()) field = value;
@@ -148,11 +157,16 @@ int command_ipbin(const std::vector<std::string>& args) {
     return fail("--vga must be on, off, or keep");
   }
 
-  dctool::write_ipbin(info, output);
+  if (in_place) {
+    dctool::write_ipbin_in_place(info);
+  } else {
+    dctool::write_ipbin(info, output);
+  }
   if (has_flag(args, "--json")) {
     std::cout << dctool::ipbin_json(info, output) << "\n";
   } else {
-    std::cout << "Wrote IP.BIN: " << output << "\n";
+    std::cout << (in_place ? "Updated IP.BIN in place: " : "Wrote IP.BIN: ")
+              << output << "\n";
   }
   return 0;
 }
@@ -233,6 +247,10 @@ int command_gdi(const std::vector<std::string>& args) {
 
   if (action == "info") {
     if (args.size() < 3) return fail("gdi info needs a .gdi path");
+    const dctool::GdiFormat format = dctool::detect_gdi_format(args[2]);
+    if (format.conversion || format.legacy_redump) {
+      std::cerr << "dctool: warning: " << format.reason << "\n";
+    }
     const std::string json_text = dctool::gdi_json(args[2]);
     const std::string output = option_value(args, "--output");
     if (!output.empty()) {
@@ -418,14 +436,22 @@ int command_dcp(const std::vector<std::string>& args) {
                 << "\"success\":true,"
                 << "\"output_dir\":" << dctool::json_string(args[4]) << ","
                 << "\"files_patched\":" << result.files_patched << ","
+                << "\"files_overwritten\":" << result.files_overwritten << ","
+                << "\"files_added\":" << result.files_added << ","
                 << "\"xdelta_applied\":" << result.xdelta_applied << ","
                 << "\"ipbin_replaced\":"
-                << dctool::json_bool(result.ipbin_replaced) << "}\n";
+                << dctool::json_bool(result.ipbin_replaced) << ","
+                << "\"ipbin_preserved\":"
+                << dctool::json_bool(result.ipbin_preserved) << "}\n";
     } else {
       std::cout << "DCP applied to: " << args[4] << "\n"
-                << "  files patched: " << result.files_patched
-                << ", xdelta deltas: " << result.xdelta_applied
-                << ", IP.BIN: " << (result.ipbin_replaced ? "replaced" : "unchanged")
+                << "  xdelta patched: " << result.files_patched
+                << ", overwritten: " << result.files_overwritten
+                << ", added: " << result.files_added
+                << ", IP.BIN: "
+                << (result.ipbin_replaced ? "replaced"
+                                          : (result.ipbin_preserved ? "preserved"
+                                                                    : "unchanged"))
                 << "\n";
     }
     return 0;

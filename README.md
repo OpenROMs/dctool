@@ -6,7 +6,7 @@ It was extracted from the Dreamcast tooling in
 and patch builder can be used without the GUI.
 
 The `.dcp` implementation is compatible with **Universal Dreamcast Patcher
-(UDP) v2.1.7**. A `.dcp` is a ZIP container holding any of:
+(UDP) v2.1.9**. A `.dcp` is a ZIP container holding any of:
 
 - `bootsector/IP.BIN` — a replacement boot sector;
 - ordinary relative paths — whole replacement files;
@@ -18,8 +18,9 @@ builder shipped in v3.7.0.
 ## Commands
 
 ```text
-dctool ipbin read <IP.BIN>
+dctool ipbin read <IP.BIN|disc.gdi|disc.cue|disc.cdi>
 dctool ipbin write <in> <out> [--product-name ...] [--region-free] [--vga=on]
+dctool ipbin write <disc.gdi|disc.cue|disc.cdi> --in-place [options]
 dctool gdi info <game.gdi> [--output tracks.json]
 dctool gdi extract-ipbin <game.gdi> <out>
 dctool gdi extract <game.gdi> <out-dir> [--sorttxt] [--bootsector] [--json]
@@ -38,11 +39,25 @@ the JSON or human summary stays on stdout.
 ### IP.BIN
 
 ```bash
+# Raw 2 KiB/32 KiB IP.BIN
 dctool ipbin read IP.BIN
 dctool ipbin write IP.BIN IP-fixed.bin \
   --product-name "SONIC ADVENTURE" \
   --region-free --vga=on --json
+
+# GDI, CUE/BIN and CDI images
+dctool ipbin read game.gdi
+dctool ipbin read game.cue
+dctool ipbin read game.cdi
+dctool ipbin write game.cdi --in-place --region-free --vga=on
 ```
+
+`ipbin read` signature-scans the source in 1 MiB chunks, so a 700 MB CDI is
+never loaded into memory. `ipbin write --in-place` updates every IP.BIN copy it
+finds in the image and leaves all other bytes untouched. Without `--in-place`,
+`ipbin write` still writes a standalone IP.BIN file. CUE/BIN editing works on
+the track as-is; dctool never reconstructs retail tracks from a DAT, so patched
+or translated discs are not silently replaced with retail data.
 
 Fields are padded with spaces to their fixed widths. Product names are stored
 as Latin-1; the other fields are ASCII. An empty option value leaves the
@@ -58,8 +73,10 @@ dctool gdi extract-ipbin game.gdi IP.BIN
 ```
 
 `gdi info` reports track number, LBA, data/audio type, sector size, filename,
-and file size. `extract-ipbin` prefers the high-density data track (LBA >=
-45000), which is where Dreamcast boot sectors live.
+and file size. It also warns when the dump is an Atomiswave/NAOMI conversion or
+Redump's legacy short GDI. `extract-ipbin` prefers the high-density data track
+(LBA >= 45000), which is where Dreamcast boot sectors live. `dcp apply` refuses
+both of those layouts instead of producing a broken patch.
 
 ### GDI extraction toolkit
 
@@ -105,6 +122,11 @@ Changed files become xdelta3 deltas when `xdelta3` is available; otherwise they
 are stored whole. New files and `bootsector/IP.BIN` are always stored whole.
 Use `--no-xdelta` to force whole-file entries.
 
+`dcp apply --json` reports xdelta-patched files, existing files overwritten by
+whole-file entries, and newly added files separately. `bootsector/IP.BIN` is
+excluded from those totals, and the patch's IP.BIN is written byte-for-byte, so
+custom boot data is never trimmed.
+
 `dctool` finds `xdelta3` in this order:
 
 1. `--xdelta3 <path>`;
@@ -124,7 +146,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 The test suite uses Catch2 v2.13.10 (fetched by CMake) and covers IP.BIN field
-round-trips, GDI parsing, DCP build/apply, and Zip Slip rejection.
+round-trips (raw, GDI, CUE/BIN and CDI), GDI parsing and layout detection, DCP
+build/apply counts, custom IP.BIN preservation, and Zip Slip rejection.
 
 ## Credits and licence
 
@@ -135,7 +158,7 @@ This is a port of the Dreamcast modules from
 - `core/src/dcp.cpp` — DCP builder and applier;
 - `core/src/zip.cpp` and `core/src/process.cpp` — miniz and subprocess helpers.
 
-The DCP format follows Universal Dreamcast Patcher v2.1.7. See also the OpenROM
+The DCP format follows Universal Dreamcast Patcher v2.1.9. See also the OpenROM
 changelog entry for DCP builder compatibility:
 <https://github.com/M5Devs/OpenROM/blob/main/CHANGELOG.md>.
 

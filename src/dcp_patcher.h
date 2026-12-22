@@ -14,9 +14,12 @@ struct DcpApplyOptions {
 
 struct DcpApplyResult {
   bool success = false;
-  int files_patched = 0;
+  int files_patched = 0;      // files restored from an xdelta entry
+  int files_overwritten = 0;  // existing files replaced by a whole-file entry
+  int files_added = 0;        // new whole files created by the patch
   int xdelta_applied = 0;
   bool ipbin_replaced = false;
+  bool ipbin_preserved = false;
   std::string error;
 };
 

@@ -48,7 +48,7 @@ jobs:
       - name: Package
         shell: bash
         env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '1.0.0' }}
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '2.1.0' }}
           PLATFORM: ${{ matrix.platform }}
           BINARY: ${{ matrix.binary }}
         run: |

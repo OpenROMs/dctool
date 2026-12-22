@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common.h"
+#include "gdi_fixture.h"
 #include "ipbin_editor.h"
 #include "test_util.h"
 
@@ -118,4 +119,76 @@ TEST_CASE("read_ipbin rejects a non Dreamcast image") {
     CHECK(std::string(error.what()).find("Not a valid Dreamcast IP.BIN") !=
           std::string::npos);
   }
+}
+
+TEST_CASE("read_ipbin finds every IP.BIN copy in a CDI") {
+  testutil::TempDir tmp("ipbin_cdi");
+  const auto cdi = tmp.path / "disc.cdi";
+  std::vector<uint8_t> image(2 * 1024 * 1024, 0xAA);
+  const size_t first = 1234567;
+  const size_t second = 1500000;
+  const auto ip = make_ipbin();
+  std::memcpy(image.data() + first, ip.data(), ip.size());
+  std::memcpy(image.data() + second, ip.data(), ip.size());
+  testutil::write_bytes(cdi, image);
+
+  auto info = read_ipbin(to_utf8(cdi));
+  CHECK(info.container == "cdi");
+  REQUIRE(info.source_offsets.size() == 2);
+  CHECK(info.source_offsets[0] == first);
+  CHECK(info.source_offsets[1] == second);
+
+  set_vga(info, true);
+  write_ipbin_in_place(info);
+
+  const auto written = testutil::read_bytes(cdi);
+  CHECK(written[first + 0x58 + 7] == '0');
+  CHECK(written[first + 0x58 + 6] == '1');
+  CHECK(written[second + 0x58 + 6] == '1');
+  CHECK(written[first + 2048] == 0xAA);
+  CHECK(written[second + 2048] == 0xAA);
+}
+
+TEST_CASE("read_ipbin reads and edits a CUE/BIN data track") {
+  testutil::TempDir tmp("ipbin_cue");
+  const auto track = tmp.path / "track01.bin";
+  const auto cue = tmp.path / "disc.cue";
+  auto image = make_ipbin();
+  image.resize(4096, 0x55);
+  testutil::write_bytes(track, image);
+  testutil::write_text(cue,
+                       "FILE \"track01.bin\" BINARY\n"
+                       "  TRACK 01 MODE1/2352\n"
+                       "    INDEX 01 00:00:00\n");
+
+  auto info = read_ipbin(to_utf8(cue));
+  CHECK(info.container == "cue");
+  REQUIRE(info.source_offsets.size() == 1);
+  CHECK(info.source_offsets[0] == 0);
+
+  set_region_free(info);
+  write_ipbin_in_place(info);
+
+  const auto written = testutil::read_bytes(track);
+  CHECK(written[0x50] == 'J');
+  CHECK(written[0x51] == 'U');
+  CHECK(written[0x52] == 'E');
+  CHECK(written[0x800] == 0x55);
+}
+
+TEST_CASE("read_ipbin reads and edits the high-density GDI track") {
+  testutil::TempDir tmp("ipbin_gdi");
+  const auto fx = gdifix::make(tmp.path / "disc");
+  auto info = read_ipbin(fx.gdi_path);
+  CHECK(info.container == "gdi");
+  REQUIRE(info.source_offsets.size() == 1);
+  CHECK(info.source_offsets[0] == 16);
+
+  set_region_free(info);
+  write_ipbin_in_place(info);
+
+  const auto written = testutil::read_bytes(fx.dir / "track03.bin");
+  CHECK(written[16 + 0x50] == 'J');
+  CHECK(written[16 + 0x51] == 'U');
+  CHECK(written[16 + 0x52] == 'E');
 }

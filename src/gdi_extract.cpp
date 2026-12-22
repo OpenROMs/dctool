@@ -13,6 +13,7 @@ namespace {
 
 constexpr uint32_t kSectorSize = 2048;
 constexpr uint32_t kWormholeSectors = 32;
+constexpr uint64_t kStreamChunk = 1u << 20;
 
 uint32_t payload_offset(int sector_size) {
   if (sector_size == 2352) return 16;
@@ -248,15 +249,27 @@ GdiExtractResult gdi_extract(const std::string& gdi_path,
     if (!relative.empty() && relative.front() == '/') relative.erase(0, 1);
     const fs::path target = root / from_utf8(relative);
     fs::create_directories(target.parent_path(), ec);
-    const std::vector<uint8_t> data = disc.read_bytes(
-        static_cast<uint64_t>(file->record.ex_loc) * kSectorSize,
-        file->record.ex_len);
-    if (!write_file(target, data)) {
-      throw std::runtime_error("Cannot write " + to_utf8(target));
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Cannot write " + to_utf8(target));
+    const uint64_t offset =
+        static_cast<uint64_t>(file->record.ex_loc) * kSectorSize;
+    uint64_t remaining = file->record.ex_len;
+    uint64_t done = 0;
+    while (remaining > 0) {
+      const uint64_t wanted = std::min(kStreamChunk, remaining);
+      const std::vector<uint8_t> chunk =
+          disc.read_bytes(offset + done, wanted);
+      if (chunk.empty()) break;
+      out.write(reinterpret_cast<const char*>(chunk.data()),
+                static_cast<std::streamsize>(chunk.size()));
+      done += chunk.size();
+      remaining -= chunk.size();
+      if (chunk.size() < wanted) break;
     }
+    if (!out) throw std::runtime_error("Cannot write " + to_utf8(target));
     apply_timestamp(target, file->record.datetime);
     ++result.files;
-    result.bytes += data.size();
+    result.bytes += done;
   }
 
   if (options.bootsector) {

@@ -7,6 +7,7 @@
 #include "gdi_fixture.h"
 #include "gdi_reader.h"
 #include "gdi_shrink.h"
+#include "ipbin_editor.h"
 #include "test_util.h"
 
 using namespace dctool;
@@ -61,6 +62,23 @@ TEST_CASE("gdishrink rewrites the dump in place and keeps backups") {
 
   // Reported output size matches what is actually on disk.
   CHECK(result.output_size == gdi_total_dumpsize(fx.gdi_path));
+}
+
+TEST_CASE("gdishrink preserves custom IP.BIN bytes") {
+  testutil::TempDir tmp("shrink_ipbin");
+  auto fx = gdifix::make(tmp.path, 1000, 1000);
+  fx.track03[16 + 0x700] = 0xAB;
+  testutil::write_bytes(fx.dir / "track03.bin", fx.track03);
+
+  GdiShrinkOptions options;
+  options.backup = false;
+  gdi_shrink(fx.gdi_path, options);
+
+  const auto shrunk = testutil::read_bytes(tmp.path / "track03.iso");
+  REQUIRE(shrunk.size() > 0x700);
+  CHECK(shrunk[0x700] == 0xAB);
+  const auto info = read_ipbin(fx.gdi_path);
+  CHECK(info.container == "gdi");
 }
 
 TEST_CASE("gdishrink --no-backup leaves no .bak files") {

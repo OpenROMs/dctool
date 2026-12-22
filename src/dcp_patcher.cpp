@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "fs_utils.h"
+#include "gdi_detect.h"
 #include "process_runner.h"
 #include "tool_resolver.h"
 #include "zip.h"
@@ -34,6 +35,16 @@ DcpApplyResult dcp_apply(const std::string& dcp_path,
   if (!fs::is_directory(disc, ec)) {
     result.error = "Disc directory not found: " + disc_dir;
     return result;
+  }
+
+  for (const auto& item : fs::directory_iterator(disc, ec)) {
+    if (ec || !item.is_regular_file()) continue;
+    if (lower_ascii(item.path().extension().string()) != ".gdi") continue;
+    const GdiFormat format = detect_gdi_format(to_utf8(item.path()));
+    if (format.conversion || format.legacy_redump) {
+      result.error = format.reason;
+      return result;
+    }
   }
 
   const fs::path source = fs::weakly_canonical(disc);
@@ -81,10 +92,14 @@ DcpApplyResult dcp_apply(const std::string& dcp_path,
     }
     const std::string normalized = lower_path(entry.name);
     if (normalized == "bootsector/ip.bin") {
-      if (!write_file(base / "IP.BIN", entry.data)) {
+      const fs::path ipbin = base / "IP.BIN";
+      const bool existed = fs::exists(ipbin, ec);
+      const bool changed = !existed || read_file(ipbin) != entry.data;
+      if (!write_file(ipbin, entry.data)) {
         return fail("Could not write IP.BIN.");
       }
-      result.ipbin_replaced = true;
+      result.ipbin_replaced = changed;
+      result.ipbin_preserved = !changed;
       report(options.progress, ++processed * 100 / total, "IP.BIN");
       continue;
     }
@@ -97,10 +112,15 @@ DcpApplyResult dcp_apply(const std::string& dcp_path,
       report(options.progress, ++processed * 100 / total, entry.name);
       continue;
     }
+    const bool existed = fs::exists(destination, ec);
     if (!write_file(destination, entry.data)) {
       return fail("Could not write patched file: " + entry.name);
     }
-    ++result.files_patched;
+    if (existed) {
+      ++result.files_overwritten;
+    } else {
+      ++result.files_added;
+    }
     report(options.progress, ++processed * 100 / total, entry.name);
   }
 

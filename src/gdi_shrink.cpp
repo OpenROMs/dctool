@@ -15,6 +15,46 @@ namespace dctool {
 namespace {
 
 constexpr uint32_t kSectorSize = 2048;
+constexpr uint64_t kStreamChunk = 1u << 20;
+
+uint64_t fnv1a(const std::vector<uint8_t>& data, uint64_t hash = 1469598103934665603ull) {
+  for (uint8_t byte : data) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+void write_disc_range(const GdiDisc& disc, uint64_t offset, uint64_t length,
+                      const fs::path& path) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) throw std::runtime_error("Cannot write " + to_utf8(path));
+  uint64_t done = 0;
+  while (done < length) {
+    const uint64_t wanted = std::min(kStreamChunk, length - done);
+    const std::vector<uint8_t> chunk = disc.read_bytes(offset + done, wanted);
+    if (chunk.empty()) break;
+    out.write(reinterpret_cast<const char*>(chunk.data()),
+              static_cast<std::streamsize>(chunk.size()));
+    done += chunk.size();
+    if (chunk.size() < wanted) break;
+  }
+  if (!out) throw std::runtime_error("Cannot write " + to_utf8(path));
+}
+
+uint64_t hash_disc_range(const GdiDisc& disc, uint64_t offset, uint64_t length) {
+  uint64_t hash = 1469598103934665603ull;
+  uint64_t done = 0;
+  while (done < length) {
+    const uint64_t wanted = std::min(kStreamChunk, length - done);
+    const std::vector<uint8_t> chunk = disc.read_bytes(offset + done, wanted);
+    if (chunk.empty()) break;
+    hash = fnv1a(chunk, hash);
+    done += chunk.size();
+    if (chunk.size() < wanted) break;
+  }
+  return hash;
+}
 
 // Compressed twice with zlib then base64, exactly as embedded in gditools.py.
 constexpr const char* kDummyDataBase64 =
@@ -36,13 +76,13 @@ std::vector<uint8_t> base64_decode(const std::string& input) {
     return -1;
   };
   std::vector<uint8_t> out;
-  int buffer = 0;
+  uint32_t buffer = 0;
   int bits = 0;
   for (char c : input) {
     if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
     const int v = value(c);
     if (v < 0) continue;
-    buffer = (buffer << 6) | v;
+    buffer = (buffer << 6) | static_cast<uint32_t>(v);
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
@@ -172,8 +212,8 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
   if (sanity_entry == nullptr) {
     throw std::runtime_error("GDI filesystem has no files to verify.");
   }
-  const std::vector<uint8_t> sanity_a = disc.read_bytes(
-      static_cast<uint64_t>(sanity_entry->record.ex_loc) * kSectorSize,
+  const uint64_t sanity_hash = hash_disc_range(
+      disc, static_cast<uint64_t>(sanity_entry->record.ex_loc) * kSectorSize,
       sanity_entry->record.ex_len);
 
   // Locate the first file sector at or beyond the last track's LBA.
@@ -245,22 +285,16 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
   if (toc_end < toc_begin) {
     throw std::runtime_error("Invalid TOC layout: last sector before track03.");
   }
-  const std::vector<uint8_t> toc_bytes =
-      read_disc.read_bytes(toc_begin, toc_end - toc_begin);
-  if (!write_file(from_utf8(otracks[2].filename), toc_bytes)) {
-    throw std::runtime_error("Cannot write " + otracks[2].filename);
-  }
+  write_disc_range(read_disc, toc_begin, toc_end - toc_begin,
+                   from_utf8(otracks[2].filename));
 
   // Last track: everything from the first file sector to the end.
   const uint64_t data_begin = first_file_sector * kSectorSize;
   const uint64_t disc_bytes = read_disc.total_bytes();
   const uint64_t data_length =
       disc_bytes > data_begin ? disc_bytes - data_begin : 0;
-  const std::vector<uint8_t> data_bytes =
-      read_disc.read_bytes(data_begin, data_length);
-  if (!write_file(from_utf8(otracks.back().filename), data_bytes)) {
-    throw std::runtime_error("Cannot write " + otracks.back().filename);
-  }
+  write_disc_range(read_disc, data_begin, data_length,
+                   from_utf8(otracks.back().filename));
 
   // Dummy low-density tracks.
   if (!write_file(from_utf8(otracks[0].filename), dummy_data_track())) {
@@ -303,10 +337,10 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
       throw std::runtime_error(
           "Filesystem of the shrinked gdi is inconsistent. Cleaning skipped.");
     }
-    const std::vector<uint8_t> sanity_b = check.read_bytes(
-        static_cast<uint64_t>(check_entry->record.ex_loc) * kSectorSize,
+    const uint64_t check_hash = hash_disc_range(
+        check, static_cast<uint64_t>(check_entry->record.ex_loc) * kSectorSize,
         check_entry->record.ex_len);
-    if (sanity_a != sanity_b) {
+    if (sanity_hash != check_hash) {
       throw std::runtime_error(
           "Filesystem of the shrinked gdi is inconsistent. Cleaning skipped.");
     }
