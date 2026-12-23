@@ -29,20 +29,27 @@ jobs:
           - os: macos-15-intel
             platform: macos-x86_64
             binary: build/dctool
-          - os: macos-15
+          - os: macos-15-intel
             platform: macos-arm64
             binary: build/dctool
+            arch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: |
+          extra=""
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            extra="-DCMAKE_OSX_ARCHITECTURES=arm64"
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $extra
 
       - name: Build
         run: cmake --build build --parallel --config Release
 
       - name: Test
+        if: matrix.arch != 'arm64'
         run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Package
