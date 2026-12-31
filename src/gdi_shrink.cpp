@@ -1,7 +1,10 @@
 #include "gdi_shrink.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <fstream>
+#include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -142,6 +145,194 @@ const Iso9660::TreeEntry* pick_last_file(
   return best;
 }
 
+// Half-open sector range [first, last).
+struct SectorSpan {
+  uint64_t first = 0;
+  uint64_t last = 0;
+};
+
+std::vector<SectorSpan> merge_spans(std::vector<SectorSpan> spans) {
+  std::sort(spans.begin(), spans.end(),
+            [](const SectorSpan& a, const SectorSpan& b) {
+              return a.first < b.first;
+            });
+  std::vector<SectorSpan> merged;
+  for (const auto& span : spans) {
+    if (span.last <= span.first) continue;
+    if (!merged.empty() && span.first <= merged.back().last) {
+      merged.back().last = std::max(merged.back().last, span.last);
+    } else {
+      merged.push_back(span);
+    }
+  }
+  return merged;
+}
+
+bool span_contains(const std::vector<SectorSpan>& spans, uint64_t sector) {
+  const auto it = std::upper_bound(
+      spans.begin(), spans.end(), sector,
+      [](uint64_t value, const SectorSpan& span) {
+        return value < span.first;
+      });
+  return it != spans.begin() && sector < std::prev(it)->last;
+}
+
+bool spans_intersect(const std::vector<SectorSpan>& spans, uint64_t first,
+                     uint64_t last) {
+  const auto it = std::lower_bound(
+      spans.begin(), spans.end(), first,
+      [](const SectorSpan& span, uint64_t value) {
+        return span.last <= value;
+      });
+  return it != spans.end() && it->first < last;
+}
+
+uint64_t extent_sectors(uint32_t bytes) {
+  return (static_cast<uint64_t>(bytes) + kSectorSize - 1) / kSectorSize;
+}
+
+uint64_t track_sectors(const GdiTrack& track) {
+  const uint64_t sector_size =
+      track.sector_size > 0 ? static_cast<uint64_t>(track.sector_size)
+                            : kSectorSize;
+  return static_cast<uint64_t>(track.filesize) / sector_size;
+}
+
+// Every sector the shrink must keep: the extent of each file and directory in
+// the ISO9660 tree, plus every track that is copied through untouched (the
+// high-density audio tracks and any intermediate data track). Marking whole
+// tracks keeps a blank run from swallowing sectors that belong to a track the
+// output still declares.
+std::vector<SectorSpan> reserved_spans(
+    const std::vector<Iso9660::TreeEntry>& entries,
+    const std::vector<GdiTrack>& tracks, size_t data_index) {
+  std::vector<SectorSpan> spans;
+  spans.reserve(entries.size() + tracks.size());
+  for (const auto& entry : entries) {
+    const uint64_t start = entry.record.ex_loc;
+    spans.push_back({start, start + extent_sectors(entry.record.ex_len)});
+  }
+  for (size_t index = 0; index < tracks.size(); ++index) {
+    if (index == data_index) continue;
+    const uint64_t start = static_cast<uint64_t>(tracks[index].lba);
+    spans.push_back({start, start + track_sectors(tracks[index])});
+  }
+  return merge_spans(std::move(spans));
+}
+
+bool is_zero(const std::vector<uint8_t>& data) {
+  return std::all_of(data.begin(), data.end(),
+                     [](uint8_t byte) { return byte == 0; });
+}
+
+struct BlankRun {
+  uint64_t first = 0;  // first dropped sector
+  uint64_t last = 0;   // first sector that has to be kept
+};
+
+// Finds the widest run of genuinely blank sectors in [begin, end) and returns
+// its edges. A sector counts as occupied when the ISO9660 tree points at it,
+// when a copied-through track owns it, or when its payload holds any non-zero
+// byte, so a returned run can be dropped without losing data.
+BlankRun widest_blank_run(const GdiDisc& disc,
+                          const std::vector<SectorSpan>& reserved,
+                          uint64_t begin, uint64_t end) {
+  BlankRun best{begin, std::max(begin, end)};
+  if (begin == 0 || end <= begin) return best;
+
+  // Seeded with the last metadata sector so every run starts right after an
+  // occupied one; `end` closes the final run.
+  std::vector<uint64_t> occupied;
+  occupied.push_back(begin - 1);
+
+  constexpr uint64_t kScanBlock = 512;
+  for (uint64_t sector = begin; sector < end; sector += kScanBlock) {
+    const uint64_t count = std::min<uint64_t>(kScanBlock, end - sector);
+    const std::vector<uint8_t> block =
+        disc.read_sectors(sector, static_cast<uint32_t>(count));
+    if (is_zero(block) && !spans_intersect(reserved, sector, sector + count)) {
+      continue;
+    }
+    for (uint64_t index = 0; index < count; ++index) {
+      const uint64_t current = sector + index;
+      const auto payload = block.begin() +
+                           static_cast<std::ptrdiff_t>(index * kSectorSize);
+      const bool blank = std::all_of(payload, payload + kSectorSize,
+                                     [](uint8_t byte) { return byte == 0; });
+      if (!blank || span_contains(reserved, current)) {
+        occupied.push_back(current);
+      }
+    }
+  }
+  occupied.push_back(end);
+
+  uint64_t widest = 0;
+  for (size_t index = 0; index + 1 < occupied.size(); ++index) {
+    const uint64_t gap = occupied[index + 1] - occupied[index] - 1;
+    if (gap > widest) {
+      widest = gap;
+      best = {occupied[index] + 1, occupied[index + 1]};
+    }
+  }
+  return best;
+}
+
+// Confirms a rewritten dump still resolves the whole filesystem: same paths,
+// every extent inside a data track, and the last file byte-identical.
+void verify_output(const std::string& output_gdi,
+                   const std::vector<Iso9660::TreeEntry>& entries,
+                   const Iso9660::TreeEntry* last_file, uint64_t last_hash) {
+  GdiDisc check = GdiDisc::open(output_gdi);
+  Iso9660 check_iso([&check](uint64_t lba, uint32_t count) {
+    return check.read_sectors(lba, count);
+  });
+  const auto check_entries = check_iso.all_entries();
+
+  std::vector<std::string> wanted_paths;
+  std::vector<std::string> found_paths;
+  wanted_paths.reserve(entries.size());
+  found_paths.reserve(check_entries.size());
+  for (const auto& entry : entries) wanted_paths.push_back(entry.path);
+  for (const auto& entry : check_entries) found_paths.push_back(entry.path);
+  std::sort(wanted_paths.begin(), wanted_paths.end());
+  std::sort(found_paths.begin(), found_paths.end());
+  if (wanted_paths != found_paths) {
+    throw std::runtime_error(
+        "Shrunk GDI lost filesystem entries; the dump was not shrunk.");
+  }
+
+  const uint64_t data_begin = static_cast<uint64_t>(check.data_lba());
+  const uint64_t data_end = data_begin + check.data_sectors();
+  const uint64_t appended_begin = check.appended_lba();
+  const uint64_t appended_end = appended_begin + check.appended_sectors();
+  for (const auto& entry : check_entries) {
+    const uint64_t start = entry.record.ex_loc;
+    const uint64_t stop = start + extent_sectors(entry.record.ex_len);
+    const bool in_data = start >= data_begin && stop <= data_end;
+    const bool in_appended = check.has_appended_track() &&
+                             start >= appended_begin && stop <= appended_end;
+    if (!in_data && !in_appended) {
+      throw std::runtime_error("Shrunk GDI dropped the data of " + entry.path +
+                               "; the dump was not shrunk.");
+    }
+  }
+
+  const Iso9660::TreeEntry* check_last = pick_last_file(check_entries);
+  if (check_last == nullptr) {
+    throw std::runtime_error(
+        "Shrunk GDI has no files; the dump was not shrunk.");
+  }
+  if (last_file == nullptr ||
+      last_hash != hash_disc_range(
+                       check,
+                       static_cast<uint64_t>(check_last->record.ex_loc) *
+                           kSectorSize,
+                       check_last->record.ex_len)) {
+    throw std::runtime_error("Shrunk GDI failed verification; the dump was "
+                             "not shrunk.");
+  }
+}
+
 }  // namespace
 
 std::vector<uint8_t> dummy_audio_track() {
@@ -216,25 +407,51 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
       disc, static_cast<uint64_t>(sanity_entry->record.ex_loc) * kSectorSize,
       sanity_entry->record.ex_len);
 
-  // Locate the first file sector at or beyond the last track's LBA.
-  std::vector<const Iso9660::TreeEntry*> files;
-  for (const auto& entry : entries) {
-    if (!entry.record.is_dir()) files.push_back(&entry);
-  }
-  std::stable_sort(files.begin(), files.end(),
-                   [](const Iso9660::TreeEntry* a, const Iso9660::TreeEntry* b) {
-                     return a->record.ex_loc > b->record.ex_loc;
-                   });
-  const uint64_t last_track_lba =
-      static_cast<uint64_t>(itracks.back().lba);
-  int64_t cursor = static_cast<int64_t>(files.size()) - 1;
-  uint64_t first_file_sector = files[static_cast<size_t>(cursor)]->record.ex_loc;
-  while (first_file_sector < last_track_lba) {
-    --cursor;
-    if (cursor < 0) {
-      throw std::runtime_error("Cannot determine the first file sector.");
+  // Locate the high-density data track (the one at LBA 45000).
+  size_t data_index = 0;
+  for (size_t index = 0; index < numtracks; ++index) {
+    if (itracks[index].lba == 45000) {
+      data_index = index;
+      break;
     }
-    first_file_sector = files[static_cast<size_t>(cursor)]->record.ex_loc;
+  }
+  const uint64_t data_lba = static_cast<uint64_t>(itracks[data_index].lba);
+  const uint64_t last_track_lba = static_cast<uint64_t>(itracks.back().lba);
+
+  // Files are not necessarily in the last track: Windows CE discs keep the game
+  // data in track03 and only the kernel in a later data track. Scan for the
+  // widest blank run instead of assuming the padding sits before the last
+  // track's LBA, and never drop a sector an extent or a copied track owns.
+  const std::vector<SectorSpan> reserved =
+      reserved_spans(entries, itracks, data_index);
+  uint64_t scan_end = last_track_lba;
+  if (numtracks == 3) {
+    // A single high-density track splits in two at the first file, exactly like
+    // gditools' gdishrink().
+    scan_end = data_lba;
+    for (const auto& entry : entries) {
+      if (entry.record.ex_loc >= data_lba) {
+        scan_end = std::min<uint64_t>(scan_end, entry.record.ex_loc);
+      }
+    }
+  }
+  const BlankRun run =
+      widest_blank_run(disc, reserved, last_toc_sector, scan_end);
+  const uint64_t first_blank_sector = std::max(run.first, last_toc_sector);
+  const uint64_t first_file_sector = std::max(run.last, first_blank_sector);
+  if (numtracks > 3 && first_file_sector > last_track_lba) {
+    throw std::runtime_error("Cannot determine the first file sector.");
+  }
+  if (options.verbose && first_file_sector < last_track_lba &&
+      spans_intersect(reserved, first_file_sector, last_track_lba)) {
+    // The moved data track now covers the LBA range of a track that keeps its
+    // own LBA, which is what GD MENU Card Manager produces when the padding
+    // precedes the high-density audio tracks. The files stay readable because
+    // their extents sit below the first kept track.
+    std::cerr << "dctool: note: the rebuilt data track starts at LBA "
+              << first_file_sector
+              << " and reaches across later tracks that keep their original "
+                 "LBA; those tracks stay separate files.\n";
   }
 
   std::vector<GdiTrack> otracks = itracks;
@@ -248,7 +465,7 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
     track.filename = replace_all(track.filename, ".bin", ".iso");
   };
   set_iso(otracks[0]);
-  set_iso(otracks[2]);
+  set_iso(otracks[data_index]);
   set_iso(otracks.back());
   if (numtracks == 3) {
     GdiTrack appended;
@@ -278,15 +495,16 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
   }
   GdiDisc read_disc = GdiDisc::from_tracks(read_tracks);
 
-  // Track03: TOC metadata from LBA 45000 up to the last TOC sector.
+  // Track03: the TOC metadata plus every sector up to the blank run the shrink
+  // drops, so files that live before the last data track keep their LBA.
   const uint64_t toc_begin =
-      static_cast<uint64_t>(otracks[2].lba) * kSectorSize;
-  const uint64_t toc_end = last_toc_sector * kSectorSize;
+      static_cast<uint64_t>(otracks[data_index].lba) * kSectorSize;
+  const uint64_t toc_end = first_blank_sector * kSectorSize;
   if (toc_end < toc_begin) {
     throw std::runtime_error("Invalid TOC layout: last sector before track03.");
   }
   write_disc_range(read_disc, toc_begin, toc_end - toc_begin,
-                   from_utf8(otracks[2].filename));
+                   from_utf8(otracks[data_index].filename));
 
   // Last track: everything from the first file sector to the end.
   const uint64_t data_begin = first_file_sector * kSectorSize;
@@ -325,26 +543,8 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
   }
 
-  // Verify the rewritten dump still exposes the same final file.
-  {
-    GdiDisc check = GdiDisc::open(to_utf8(output_gdi));
-    Iso9660 check_iso([&check](uint64_t lba, uint32_t count) {
-      return check.read_sectors(lba, count);
-    });
-    const auto check_entries = check_iso.all_entries();
-    const Iso9660::TreeEntry* check_entry = pick_last_file(check_entries);
-    if (check_entry == nullptr) {
-      throw std::runtime_error(
-          "Filesystem of the shrinked gdi is inconsistent. Cleaning skipped.");
-    }
-    const uint64_t check_hash = hash_disc_range(
-        check, static_cast<uint64_t>(check_entry->record.ex_loc) * kSectorSize,
-        check_entry->record.ex_len);
-    if (sanity_hash != check_hash) {
-      throw std::runtime_error(
-          "Filesystem of the shrinked gdi is inconsistent. Cleaning skipped.");
-    }
-  }
+  // Verify the rewritten dump still resolves every file of the original tree.
+  verify_output(to_utf8(output_gdi), entries, sanity_entry, sanity_hash);
 
   if (in_place && options.backup && options.erase_backup) {
     fs::remove(gdi_abs.string() + ".bak", ec);
@@ -357,6 +557,7 @@ GdiShrinkResult gdi_shrink(const std::string& gdi_path,
   result.input_size = input_size;
   result.output_size = gdi_total_dumpsize(to_utf8(output_gdi));
   result.output_gdi = to_utf8(output_gdi);
+  result.first_blank_sector = first_blank_sector;
   result.first_file_sector = first_file_sector;
   result.last_toc_sector = last_toc_sector;
   return result;

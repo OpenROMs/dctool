@@ -107,9 +107,15 @@ where the first entry is the last object written to the disc. `--crit` selects
 `ex_loc` (default), `size`, or `name`; a lowercase criterion reverses the order,
 and `--biggest-outer` / `--smallest-outer` are shortcuts for the size variants.
 `shrink` rebuilds track01/02 as dummies, rewrites the TOC and data tracks as
-2048-byte ISO files, drops the padding between them, and reports the input and
-output sizes. `to-iso` preserves the disc's absolute LBA layout so the result is
-a valid (if sparse) ISO9660 image.
+2048-byte ISO files, drops the widest run of blank sectors between the directory
+records and the final data track, and reports the input and output sizes. File
+data keeps its original LBA, so a disc whose game files live in `track03` (Windows
+CE titles such as Bust-A-Move 4) keeps every file: a sector is dropped only when
+nothing in the ISO9660 tree points at it, no kept track owns it, and its payload
+is all zeroes. The shrunk dump is reopened and verified (same paths, every extent
+inside a data track, last file byte-identical) before the command reports success.
+`to-iso` preserves the disc's absolute LBA layout so the result is a valid (if
+sparse) ISO9660 image.
 
 ### DCP
 

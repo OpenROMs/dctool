@@ -17,7 +17,7 @@
 #include "ipbin_editor.h"
 
 #ifndef DCTOOL_VERSION
-#define DCTOOL_VERSION "2.1.0"
+#define DCTOOL_VERSION "2.1.1"
 #endif
 
 namespace {
@@ -209,8 +209,10 @@ void print_gdi_action_help(const std::string& action) {
     std::cout
         << "Usage: dctool gdi shrink <game.gdi> [out-dir] [options]\n\n"
         << "Rewrites the dump with dummy low-density tracks and 2048-byte ISO\n"
-        << "data tracks, dropping the padding between the TOC and game data.\n"
-        << "Shrinking in place backs everything up to <name>.bak first.\n\n"
+        << "data tracks, dropping the widest run of blank sectors between the\n"
+        << "directory records and the final data track. File data keeps its\n"
+        << "original LBA, so files that live in track03 survive. Shrinking in\n"
+        << "place backs everything up to <name>.bak first.\n\n"
         << "Options:\n"
         << "  --keep-backup   Keep the .bak files (default when in place)\n"
         << "  --no-backup     Do not create .bak files\n"
@@ -338,6 +340,8 @@ int command_gdi(const std::vector<std::string>& args) {
                 << "\"input_size\":" << result.input_size << ","
                 << "\"output_size\":" << result.output_size << ","
                 << "\"output\":" << dctool::json_string(result.output_gdi) << ","
+                << "\"first_blank_sector\":" << result.first_blank_sector
+                << ","
                 << "\"first_file_sector\":" << result.first_file_sector << ","
                 << "\"last_toc_sector\":" << result.last_toc_sector
                 << "}\n";

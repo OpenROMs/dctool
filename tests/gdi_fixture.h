@@ -231,4 +231,187 @@ inline Fixture make(const fs::path& dir, uint32_t track01_sectors = 1,
   return fx;
 }
 
+// A Windows CE style layout, the shape reported in OpenROMs/dctool#1: the game
+// files live in track03 with a wide blank gap after the directory records, two
+// CD-DA tracks sit in the high-density area, and the kernel (0WINCEOS.BIN) is
+// alone in a later data track. The final track is numbered 26 in the real disc
+// (Bust-A-Move 4, T-8117N).
+constexpr uint32_t kWinceDataLba = 45000;
+constexpr uint32_t kWinceTrackSectors = 1000;
+constexpr uint32_t kWinceFirstFileLba = 45600;
+constexpr uint32_t kWinceLastTocSector = kWinceDataLba + 23;
+constexpr uint32_t kWinceLastTrackLba = 46100;
+
+struct WinceFixture {
+  fs::path dir;
+  std::string gdi_path;
+  // Absolute ISO9660 path (without the ;1 version) -> file contents.
+  std::vector<std::pair<std::string, std::string>> files;
+};
+
+inline std::string wince_bytes(size_t size, char seed) {
+  std::string value(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    value[i] = static_cast<char>(seed + (i % 16));
+  }
+  return value;
+}
+
+inline WinceFixture make_wince(const fs::path& dir) {
+  WinceFixture fx;
+  fx.dir = dir;
+  fs::create_directories(dir);
+
+  struct FileSpec {
+    const char* name;   // raw record name, version included
+    const char* path;   // absolute ISO9660 path used for comparison
+    uint32_t lba;
+    size_t size;
+    char seed;
+  };
+  const FileSpec specs[] = {
+      {"0GDTEX.PVR;1", "/0GDTEX.PVR", kWinceDataLba + 600, 5000, 'A'},
+      {"A.PVR;1", "/IMAGE/A.PVR", kWinceDataLba + 700, 4000, 'B'},
+      {"B.PCM;1", "/WAVE/B.PCM", kWinceDataLba + 800, 3000, 'C'},
+      {"BM4.EXE;1", "/WINCE/BM4.EXE", kWinceDataLba + 900, 6000, 'D'},
+      {"0WINCEOS.BIN;1", "/0WINCEOS.BIN", kWinceLastTrackLba, 20000, 'E'},
+      {"EXTRA.DAT;1", "/WINCE/EXTRA.DAT", kWinceLastTrackLba + 20, 1000, 'F'},
+  };
+
+  std::vector<std::string> contents;
+  for (const auto& spec : specs) {
+    contents.push_back(wince_bytes(spec.size, spec.seed));
+    fx.files.emplace_back(spec.path, contents.back());
+  }
+
+  const auto root_self = make_record(std::string(1, '\0'), kWinceDataLba + 19, kSectorSize, 2);
+  const auto root_parent = make_record(std::string(1, '\1'), kWinceDataLba + 19, kSectorSize, 2);
+  const auto image_dir = make_record("IMAGE", kWinceDataLba + 20, kSectorSize, 2);
+  const auto wave_dir = make_record("WAVE", kWinceDataLba + 21, kSectorSize, 2);
+  const auto wince_dir = make_record("WINCE", kWinceDataLba + 22, kSectorSize, 2);
+  const auto gdtex_rec = make_record(specs[0].name, specs[0].lba,
+                                     static_cast<uint32_t>(specs[0].size), 0);
+  const auto winceos_rec = make_record(specs[4].name, specs[4].lba,
+                                       static_cast<uint32_t>(specs[4].size), 0);
+
+  auto build_dir = [](const std::vector<std::vector<uint8_t>>& records) {
+    std::vector<uint8_t> data(kSectorSize, 0);
+    size_t offset = 0;
+    for (const auto& record : records) {
+      std::memcpy(data.data() + offset, record.data(), record.size());
+      offset += record.size();
+    }
+    return data;
+  };
+
+  const auto root_dir = build_dir({root_self, root_parent, gdtex_rec,
+                                   winceos_rec, image_dir, wave_dir,
+                                   wince_dir});
+  const auto image_dir_data = build_dir(
+      {make_record(std::string(1, '\0'), kWinceDataLba + 20, kSectorSize, 2),
+       make_record(std::string(1, '\1'), kWinceDataLba + 19, kSectorSize, 2),
+       make_record(specs[1].name, specs[1].lba,
+                   static_cast<uint32_t>(specs[1].size), 0)});
+  const auto wave_dir_data = build_dir(
+      {make_record(std::string(1, '\0'), kWinceDataLba + 21, kSectorSize, 2),
+       make_record(std::string(1, '\1'), kWinceDataLba + 19, kSectorSize, 2),
+       make_record(specs[2].name, specs[2].lba,
+                   static_cast<uint32_t>(specs[2].size), 0)});
+  const auto wince_dir_data = build_dir(
+      {make_record(std::string(1, '\0'), kWinceDataLba + 22, kSectorSize, 2),
+       make_record(std::string(1, '\1'), kWinceDataLba + 19, kSectorSize, 2),
+       make_record(specs[3].name, specs[3].lba,
+                   static_cast<uint32_t>(specs[3].size), 0),
+       make_record(specs[5].name, specs[5].lba,
+                   static_cast<uint32_t>(specs[5].size), 0)});
+
+  // Little-endian path table: root, IMAGE, WAVE, WINCE.
+  std::vector<uint8_t> path_table;
+  auto add_path = [&path_table](const std::string& name, uint32_t lba) {
+    size_t p = path_table.size();
+    path_table.resize(p + 8 + name.size() + (name.size() % 2), 0);
+    path_table[p++] = static_cast<uint8_t>(name.size());
+    path_table[p++] = 0;
+    put_le32(path_table, p, lba);
+    put_le16(path_table, p, 1);
+    std::memcpy(path_table.data() + p, name.data(), name.size());
+  };
+  add_path(std::string(1, '\0'), kWinceDataLba + 19);
+  add_path("IMAGE", kWinceDataLba + 20);
+  add_path("WAVE", kWinceDataLba + 21);
+  add_path("WINCE", kWinceDataLba + 22);
+
+  const auto pvd = build_pvd(kWinceTrackSectors,
+                             static_cast<uint32_t>(path_table.size()),
+                             kWinceDataLba + kPathTableSector, root_self);
+  std::vector<uint8_t> term(kSectorSize, 0);
+  term[0] = 255;
+  std::memcpy(term.data() + 1, "CD001", 5);
+  term[6] = 1;
+
+  std::vector<uint8_t> track03(
+      static_cast<size_t>(kWinceTrackSectors) * 2352, 0);
+  auto put_sector = [](std::vector<uint8_t>& track, uint32_t base,
+                       uint32_t sector, const std::vector<uint8_t>& payload) {
+    const size_t offset = static_cast<size_t>(sector - base) * 2352 + 16;
+    const size_t length = std::min<size_t>(payload.size(), kSectorSize);
+    std::memcpy(track.data() + offset, payload.data(), length);
+  };
+  // Spills a payload across consecutive 2352-byte sectors (16-byte headers).
+  auto put_data = [](std::vector<uint8_t>& track, uint32_t base, uint32_t lba,
+                     const std::vector<uint8_t>& payload) {
+    for (size_t offset = 0; offset < payload.size(); offset += kSectorSize) {
+      const size_t chunk = std::min<size_t>(kSectorSize, payload.size() - offset);
+      const size_t at =
+          static_cast<size_t>(lba - base + offset / kSectorSize) * 2352 + 16;
+      std::memcpy(track.data() + at, payload.data() + offset, chunk);
+    }
+  };
+  std::vector<uint8_t> ipbin(kSectorSize, 0x20);
+  std::memcpy(ipbin.data(), "SEGA SEGAKATANA", 15);
+  put_sector(track03, kWinceDataLba, kWinceDataLba, ipbin);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + kPvdSector, pvd);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + kTermSector, term);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + kPathTableSector, path_table);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + 19, root_dir);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + 20, image_dir_data);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + 21, wave_dir_data);
+  put_sector(track03, kWinceDataLba, kWinceDataLba + 22, wince_dir_data);
+  for (size_t index = 0; index < 4; ++index) {
+    const auto& spec = specs[index];
+    put_data(track03, kWinceDataLba, spec.lba,
+             std::vector<uint8_t>(contents[index].begin(),
+                                  contents[index].end()));
+  }
+
+  // The final data track holds 0WINCEOS.BIN and one extra file of WINCE/.
+  std::vector<uint8_t> track26(static_cast<size_t>(30) * 2352, 0);
+  for (size_t index = 4; index < 6; ++index) {
+    const auto& spec = specs[index];
+    put_data(track26, kWinceLastTrackLba, spec.lba,
+             std::vector<uint8_t>(contents[index].begin(),
+                                  contents[index].end()));
+  }
+
+  testutil::write_bytes(dir / "track01.bin", std::vector<uint8_t>(2352, 0));
+  testutil::write_bytes(dir / "track02.bin", std::vector<uint8_t>(2352, 0));
+  testutil::write_bytes(dir / "track03.bin", track03);
+  testutil::write_bytes(dir / "track04.bin",
+                        std::vector<uint8_t>(static_cast<size_t>(20) * 2352, 0));
+  testutil::write_bytes(dir / "track05.bin",
+                        std::vector<uint8_t>(static_cast<size_t>(20) * 2352, 0));
+  testutil::write_bytes(dir / "track26.bin", track26);
+
+  const std::string gdi = "6\n"
+                          "1 0 4 2352 track01.bin 0\n"
+                          "2 150 0 2352 track02.bin 0\n"
+                          "3 45000 4 2352 track03.bin 0\n"
+                          "4 46000 0 2352 track04.bin 0\n"
+                          "5 46020 0 2352 track05.bin 0\n"
+                          "26 46100 4 2352 track26.bin 0\n";
+  testutil::write_text(dir / "game.gdi", gdi);
+  fx.gdi_path = (dir / "game.gdi").string();
+  return fx;
+}
+
 }  // namespace gdifix
